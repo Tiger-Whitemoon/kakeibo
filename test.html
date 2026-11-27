@@ -691,6 +691,269 @@
 
 </script>
 <script>
+/* Googleドライブ同期（設計書「同期設計」）
+ * 端末の IndexedDB を主にし、ドライブのアプリ専用フォルダにある1つのファイルと合わせる。
+ * 同じ id のデータは updatedAt が新しい方を採用し、削除は deleted の印で伝える。 */
+(function (KB) {
+  'use strict';
+  const U = KB.util;
+  const S = (KB.sync = {});
+  const STORES = ['accounts', 'categories', 'transactions', 'snapshots'];
+  const PURGE_DAYS = 90;
+
+  /* ---------- 合わせる（純粋関数） ---------- */
+  S.merge = function (local, remote, nowIso) {
+    const cutoff = new Date(new Date(nowIso).getTime() - PURGE_DAYS * 864e5).toISOString();
+    const out = {};
+    STORES.forEach((s) => {
+      const map = new Map();
+      (local[s] || []).forEach((r) => map.set(r.id, r));
+      (remote[s] || []).forEach((r) => {
+        const cur = map.get(r.id);
+        if (!cur || (r.updatedAt || '') > (cur.updatedAt || '')) map.set(r.id, r);
+      });
+      out[s] = [...map.values()].filter((r) => !(r.deleted && (r.updatedAt || '') < cutoff));
+    });
+    return out;
+  };
+  const canon = (d) => STORES.map((s) => JSON.stringify((d[s] || []).slice().sort((a, b) => (a.id < b.id ? -1 : 1)))).join('\n');
+  S.sameData = (a, b) => canon(a) === canon(b);
+  const current = () => {
+    const o = {};
+    STORES.forEach((s) => (o[s] = KB.state[s].slice()));
+    return o;
+  };
+  const toJSON = (d) => JSON.stringify(Object.assign({ app: 'kakeibo', version: 1, exportedAt: U.now() }, d));
+
+  /**
+   * 端末とドライブで同じ種類・同じ名前のカテゴリがあれば、ドライブ側に寄せる。
+   * 端末側のカテゴリには削除印を付け、その取引のカテゴリをドライブ側に付け替える。
+   */
+  S.unifyCategories = function (local, remote, nowIso) {
+    const key = (c) => c.kind + '\u0000' + c.name;
+    const rmap = new Map();
+    (remote.categories || []).filter((c) => !c.deleted).forEach((c) => { if (!rmap.has(key(c))) rmap.set(key(c), c.id); });
+    const swap = new Map();
+    (local.categories || []).filter((c) => !c.deleted).forEach((c) => {
+      const rid = rmap.get(key(c));
+      if (rid && rid !== c.id) swap.set(c.id, rid);
+    });
+    if (!swap.size) return local;
+    return Object.assign({}, local, {
+      categories: local.categories.map((c) => (swap.has(c.id) ? Object.assign({}, c, { deleted: true, updatedAt: nowIso }) : c)),
+      transactions: local.transactions.map((t) => (swap.has(t.categoryId) ? Object.assign({}, t, { categoryId: swap.get(t.categoryId), updatedAt: nowIso }) : t)),
+    });
+  };
+
+  /* ---------- 状態 ---------- */
+  const setting = (k) => KB.state.settings[k];
+  S.enabled = () => !!setting('syncEnabled') && KB.drive.available();
+  S.status = 'off';
+  S.message = '';
+  S.pendingBlobs = 0;
+  const listeners = [];
+  S.onStatus = (fn) => listeners.push(fn);
+  const notify = () => listeners.forEach((fn) => { try { fn(); } catch (e) { console.error(e); } });
+  function setStatus(st, msg) {
+    S.status = st;
+    S.message = msg || '';
+    notify();
+  }
+  /** 未同期の件数（前回の同期より後に変更したデータ＋未送信のレシート＋ゴミ箱へ移す予定のレシート） */
+  S.pendingCount = function () {
+    if (!S.enabled()) return 0;
+    const last = setting('lastSyncAt') || '';
+    let n = 0;
+    STORES.forEach((s) => KB.state[s].forEach((r) => { if ((r.updatedAt || '') > last) n++; }));
+    return n + S.pendingBlobs + (setting('pendingTrash') || []).length;
+  };
+  S.refreshPending = async () => {
+    S.pendingBlobs = (await KB.db.allBlobs()).length;
+    notify();
+  };
+
+  /* ---------- 同期の実行 ---------- */
+  let timer = null, running = false, again = false;
+  S.schedule = function (delay) {
+    if (!S.enabled()) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => S.run(false), delay == null ? 5000 : delay);
+    S.refreshPending();
+  };
+
+  /** interactive=true はボタン操作から（必要ならGoogleのログイン画面を出す） */
+  S.run = async function (interactive) {
+    if (!S.enabled()) return false;
+    if (running) { again = true; return false; }
+    running = true;
+    setStatus('syncing');
+    let ok = false;
+    try {
+      await KB.drive.getToken(!!interactive);
+      await uploadReceipts();
+      await processTrash();
+      await syncData();
+      setStatus('idle');
+      ok = true;
+    } catch (e) {
+      if (e.message === KB.drive.NEED_LOGIN) setStatus('login');
+      else if (e.offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) setStatus('offline');
+      else { console.error(e); setStatus('error', e.message); }
+    } finally {
+      running = false;
+      await S.refreshPending();
+      if (again) { again = false; S.schedule(1000); }
+    }
+    return ok;
+  };
+
+  async function syncData() {
+    const Dr = KB.drive;
+    const startedAt = U.now();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const f = await Dr.findDataFile();
+      let remote = {};
+      if (f) {
+        const parsed = KB.io.parseBackup(await Dr.readText(f.id));
+        if (parsed.error) throw new Error('ドライブのデータを読めませんでした（' + parsed.error + '）');
+        remote = parsed.data;
+      }
+      // 読み込み中に端末で入力された分も含めて合わせる
+      const merged = S.merge(current(), remote, startedAt);
+      if (!S.sameData(merged, current())) {
+        await KB.db.replaceAll(merged);
+        if (S.onApplied) S.onApplied();
+      }
+      if (f && S.sameData(merged, remote)) break; // ドライブ側は変更なし
+      const text = toJSON(merged);
+      if (f) {
+        // 読み込んだ後に別の端末が書き込んでいたら、最初からやり直す
+        if (String(await Dr.fileVersion(f.id)) !== String(f.version)) continue;
+        await Dr.updateDataFile(f.id, text);
+      } else await Dr.createDataFile(text);
+      break;
+    }
+    let maxUpd = startedAt;
+    STORES.forEach((s) => KB.state[s].forEach((r) => { if ((r.updatedAt || '') > maxUpd && (r.updatedAt || '') <= U.now()) maxUpd = r.updatedAt; }));
+    await KB.db.setSetting('lastSyncAt', maxUpd);
+  }
+
+  /* ---------- レシート ---------- */
+  async function folderId(key, name, parentKey) {
+    const Dr = KB.drive;
+    const folders = Object.assign({}, setting('driveFolders') || {});
+    if (folders[key]) return folders[key];
+    const parent = parentKey ? folders[parentKey] : null;
+    let id = await Dr.findFolder(name, parent);
+    if (!id) id = await Dr.createFolder(name, parent);
+    folders[key] = id;
+    await KB.db.setSetting('driveFolders', folders);
+    return id;
+  }
+  async function monthFolder(date) {
+    await folderId('root', KB.drive.RECEIPT_FOLDER, null);
+    return folderId('m' + U.ym(date), U.ym(date), 'root');
+  }
+
+  async function uploadReceipts() {
+    const blobs = await KB.db.allBlobs();
+    for (const b of blobs) {
+      const tx = KB.state.transactions.find((t) => t.id === b.txId);
+      const rc = tx && !tx.deleted && (tx.receipts || []).find((r) => r.id === b.id);
+      if (!rc || rc.fileId) { await KB.db.deleteBlob(b.id); continue; } // 取引が消えた・送信済み
+      let res;
+      try {
+        res = await KB.drive.uploadFile(b.blob, rc.name, rc.mime, await monthFolder(tx.date));
+      } catch (e) {
+        if (e.status !== 404) throw e;
+        await KB.db.setSetting('driveFolders', {}); // フォルダが消されていたら作り直す
+        res = await KB.drive.uploadFile(b.blob, rc.name, rc.mime, await monthFolder(tx.date));
+      }
+      const latest = KB.state.transactions.find((t) => t.id === b.txId);
+      const receipts = (latest.receipts || []).map((r) => (r.id === b.id ? Object.assign({}, r, { fileId: res.id }) : r));
+      await KB.db.save('transactions', Object.assign({}, latest, { receipts }));
+      await KB.db.deleteBlob(b.id);
+    }
+  }
+
+  async function processTrash() {
+    let list = (setting('pendingTrash') || []).slice();
+    while (list.length) {
+      try { await KB.drive.trashFile(list[0]); } catch (e) { if (e.status !== 404 && e.status !== 403) throw e; }
+      list = list.slice(1);
+      await KB.db.setSetting('pendingTrash', list);
+    }
+  }
+  S.queueTrash = async (fileIds) => {
+    if (!fileIds.length) return;
+    await KB.db.setSetting('pendingTrash', (setting('pendingTrash') || []).concat(fileIds));
+    S.schedule(1000);
+  };
+
+  /* ---------- 始める・やめる ---------- */
+  /**
+   * 同期を始める（ボタン操作から呼ぶ）。
+   * 端末とドライブの両方にデータがあるときは ask() で「合わせる／ドライブ／この端末」を選ぶ。
+   */
+  S.enable = async function (ask) {
+    const Dr = KB.drive;
+    await Dr.getToken(true);
+    const f = await Dr.findDataFile();
+    const alive = (d) => (d.accounts || []).some((a) => !a.deleted);
+    const local = current();
+    if (f) {
+      const parsed = KB.io.parseBackup(await Dr.readText(f.id));
+      if (parsed.error) throw new Error('ドライブのデータを読めませんでした（' + parsed.error + '）');
+      const remote = parsed.data;
+      if (alive(local) && alive(remote)) {
+        const choice = await ask();
+        if (!choice) return false;
+        if (choice === 'drive') await KB.db.replaceAll(S.merge({}, remote, U.now()));
+        else if (choice === 'local') await Dr.updateDataFile(f.id, toJSON(local));
+        else {
+          // 合わせる：同じ名前のカテゴリ（初期カテゴリなど）は1つにまとめる
+          await KB.db.replaceAll(S.merge(S.unifyCategories(current(), remote, U.now()), remote, U.now()));
+        }
+      } else if (alive(remote)) await KB.db.replaceAll(S.merge({}, remote, U.now()));
+    }
+    await KB.db.setSetting('syncEnabled', true);
+    await KB.db.setSetting('lastSyncAt', '');
+    await S.run(false);
+    return true;
+  };
+
+  /** 新しい端末で、ドライブのデータから始める */
+  S.startFromDrive = async function () {
+    const Dr = KB.drive;
+    await Dr.getToken(true);
+    const f = await Dr.findDataFile();
+    if (!f) throw new Error('Googleドライブに家計簿のデータがありません。先に、使っている端末の「設定」で同期を始めてください');
+    const parsed = KB.io.parseBackup(await Dr.readText(f.id));
+    if (parsed.error) throw new Error('ドライブのデータを読めませんでした（' + parsed.error + '）');
+    await KB.db.replaceAll(S.merge({}, parsed.data, U.now()));
+    await KB.db.setSetting('syncEnabled', true);
+    await KB.db.setSetting('lastSyncAt', U.now());
+    setStatus('idle');
+    return true;
+  };
+
+  /** 同期をやめる。deleteRemote=true ならドライブのデータファイルも削除（レシート画像は残す） */
+  S.disable = async function (deleteRemote) {
+    const Dr = KB.drive;
+    if (deleteRemote) {
+      await Dr.getToken(true);
+      const f = await Dr.findDataFile();
+      if (f) await Dr.deleteFile(f.id);
+    }
+    Dr.revoke();
+    await KB.db.setSetting('syncEnabled', false);
+    await KB.db.setSetting('driveFolders', {});
+    setStatus('off');
+  };
+})(typeof window !== 'undefined' ? (window.KB = window.KB || {}) : (globalThis.KB = globalThis.KB || {}));
+
+</script>
+<script>
 /* 残高計算の自動テスト（設計書「テスト観点」） — test.html と Node の両方で動く */
 (function (KB) {
   'use strict';
@@ -856,6 +1119,35 @@
     dS.transactions = [tx({ type: 'expense', date: '2026-11-17', amount: 1000, accountId: '財布', categoryId: '食費' })];
     m = B.buildModel(dS);
     eq('朝時点の登録はその日の支出を含まない', [B.balanceAt(m, '財布', '2026-11-17', 'start').value, B.balanceAt(m, '財布', '2026-11-17', 'end').value], [30000, 29000]);
+
+    // 同期：合わせるルール
+    const S = KB.sync;
+    const sr = (id, upd, extra) => Object.assign({ id, updatedAt: upd }, extra || {});
+    const SL = { accounts: [], categories: [], snapshots: [], transactions: [
+      sr('t1', '2026-11-20T10:00:00Z', { amount: 100 }), sr('t2', '2026-11-20T10:00:00Z', { amount: 200 }),
+      sr('t3', '2026-11-20T10:00:00Z', { amount: 300 }), sr('t5', '2026-11-20T10:00:00Z', { amount: 500 }) ] };
+    const SR = { accounts: [], categories: [], snapshots: [], transactions: [
+      sr('t1', '2026-11-21T10:00:00Z', { amount: 111 }), sr('t2', '2026-11-19T10:00:00Z', { amount: 222 }),
+      sr('t3', '2026-11-21T10:00:00Z', { amount: 300, deleted: true }), sr('t4', '2026-11-21T10:00:00Z', { amount: 400 }),
+      sr('t5', '2026-11-20T10:00:00Z', { amount: 555 }), sr('old', '2026-07-01T00:00:00Z', { deleted: true }) ] };
+    const M = S.merge(SL, SR, '2026-11-27T00:00:00Z');
+    const get = (id) => M.transactions.find((x) => x.id === id);
+    eq('同期：ドライブ側が新しければドライブを採用', get('t1').amount, 111);
+    eq('同期：端末側が新しければ端末を採用', get('t2').amount, 200);
+    eq('同期：別の端末での削除が伝わる', get('t3').deleted, true);
+    eq('同期：片方にしかないデータは残る', get('t4').amount, 400);
+    eq('同期：更新日時が同じなら端末側を採用', get('t5').amount, 500);
+    eq('同期：90日を過ぎた削除印は整理する', !!get('old'), false);
+    const Mrev = Object.assign({}, M, { transactions: M.transactions.slice().reverse() });
+    eq('同期：同じ内容かの判定（並び順は無視）', [S.sameData(M, Mrev), S.sameData(SL, SR)], [true, false]);
+
+    const UL = { categories: [{ id: 'c-l', kind: 'expense', name: '食費' }, { id: 'c-only', kind: 'expense', name: '趣味' }],
+      transactions: [{ id: 'x', categoryId: 'c-l' }, { id: 'y', categoryId: 'c-only' }], accounts: [], snapshots: [] };
+    const UR = { categories: [{ id: 'c-r', kind: 'expense', name: '食費' }], transactions: [], accounts: [], snapshots: [] };
+    const UN = S.unifyCategories(UL, UR, '2026-11-27T00:00:00Z');
+    eq('同期開始時に合わせる：同じ名前のカテゴリはドライブ側にまとめる',
+      [UN.categories.find((c) => c.id === 'c-l').deleted, UN.transactions.map((t) => t.categoryId), !!UN.categories.find((c) => c.id === 'c-only').deleted],
+      [true, ['c-r', 'c-only'], false]);
 
     // 金額入力
     eq('金額：全角・カンマ・円', U.parseAmount('１，２００円').value, 1200);

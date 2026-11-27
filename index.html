@@ -214,6 +214,35 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 #toast.error { background: var(--bad); }
 
+/* 同期表示 */
+.sync-btn { margin-left: auto; flex: none; font: inherit; font-size: .8rem; font-weight: 700; border: 1px solid rgba(255,255,255,.5);
+  background: rgba(255,255,255,.12); color: #fff; border-radius: 999px; padding: 4px 12px; cursor: pointer; white-space: nowrap; }
+.sync-btn.ok { border-color: rgba(255,255,255,.35); font-weight: 500; }
+.sync-btn.warn { background: #fff4dc; color: var(--warn); border-color: #fff4dc; }
+.sync-btn.bad { background: var(--bad-soft); color: var(--bad); border-color: var(--bad-soft); }
+.sync-btn.busy { opacity: .8; }
+ul.plain { margin: 6px 0 10px; padding-left: 1.2em; }
+ul.plain li { margin: 3px 0; }
+.choices { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.choices .btn { flex-direction: column; align-items: flex-start; text-align: left; padding: 10px 14px; }
+.choices .btn small { font-weight: 400; font-size: .78rem; opacity: .85; }
+.choices .btn.ghost { align-items: center; }
+
+/* レシート */
+.rc-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.rc-tile { position: relative; width: 76px; height: 76px; }
+.rc-thumb { width: 100%; height: 100%; border: 1px solid #cfd5cf; border-radius: 8px; overflow: hidden; padding: 0; background: #f7f9f6; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.rc-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.rc-ph { color: var(--ink2); font-size: .8rem; }
+.rc-pdf { font-weight: 800; color: var(--bad); }
+.rc-del { position: absolute; top: -7px; right: -7px; width: 24px; height: 24px; border-radius: 50%; border: none; background: #1d2320; color: #fff; font-size: 14px; line-height: 1; cursor: pointer; }
+.rc-badge { position: absolute; left: 4px; bottom: 4px; font-size: .62rem; font-weight: 700; background: var(--warn-soft); color: var(--warn); border-radius: 4px; padding: 0 4px; }
+.rc-add { width: 76px; height: 76px; border: 1.5px dashed #b8c1b9; border-radius: 8px; background: #fff; color: var(--accent); font: inherit; font-size: 1.4rem; font-weight: 700; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; }
+.rc-add span { font-size: .62rem; font-weight: 600; margin-top: 4px; }
+.tag.rc { background: #eef1fb; color: #3b55a5; margin-left: 4px; }
+dialog.viewer { width: min(900px, calc(100vw - 16px)); }
+.viewer-body img { display: block; max-width: 100%; max-height: calc(100vh - 160px); margin: 0 auto; border-radius: 6px; }
+
 /* カレンダー */
 .cal { table-layout: fixed; width: 100%; border-collapse: collapse; margin-top: 6px; }
 .cal th { font-size: .78rem; color: var(--ink2); padding: 6px 0; text-align: center; font-weight: 600; }
@@ -251,6 +280,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
   :root { font-size: 15px; }
   .topbar { height: auto; padding: 0; flex-direction: column; align-items: stretch; gap: 0; }
   .brand { padding: 10px 14px 4px; }
+  .sync-btn { position: absolute; top: 8px; right: 10px; }
   #nav { padding: 4px 8px 8px; }
   main { padding: 12px 10px 110px; }
   .card { padding: 14px 12px; }
@@ -312,6 +342,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
 <header class="topbar no-print">
   <a class="brand" href="#home">家計簿<span>試用版</span></a>
   <nav id="nav" aria-label="画面"></nav>
+  <button id="sync-btn" class="sync-btn" type="button" hidden></button>
 </header>
 <div id="banner" class="notice bad no-print" hidden></div>
 <main id="app"><p class="loading">読み込み中…</p></main>
@@ -999,7 +1030,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
   'use strict';
   const U = KB.util;
   const DB_NAME = 'kakeibo';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2; // 2：レシート画像の一時保存（blobs）を追加
   const STORES = ['accounts', 'categories', 'transactions', 'snapshots'];
   const D = (KB.db = { persistent: false, error: null });
   let db = null;
@@ -1030,6 +1061,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
           if (!d.objectStoreNames.contains(s)) d.createObjectStore(s, { keyPath: 'id' });
         });
         if (!d.objectStoreNames.contains('settings')) d.createObjectStore('settings', { keyPath: 'key' });
+        if (!d.objectStoreNames.contains('blobs')) d.createObjectStore('blobs', { keyPath: 'id' });
       };
       r.onsuccess = () => {
         db = r.result;
@@ -1088,6 +1120,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
       else arr.push(rec);
     });
     KB.invalidate();
+    if (KB.onDataChanged) KB.onDataChanged();
   };
   D.save = (store, rec) => D.saveMany([[store, rec]]);
 
@@ -1102,7 +1135,24 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
     await writeMany([{ store: 'settings', rec: { key, value } }]);
   };
 
-  /** 全データの置き換え（バックアップからの復元・全削除） */
+  /* レシート画像の一時保存（ドライブに送るまで） */
+  function blobOp(mode, arg) {
+    if (!db) return Promise.resolve(mode === 'all' ? [] : null);
+    return new Promise((resolve, reject) => {
+      const t = db.transaction('blobs', mode === 'put' || mode === 'del' ? 'readwrite' : 'readonly');
+      const st = t.objectStore('blobs');
+      const r = mode === 'put' ? st.put(arg) : mode === 'del' ? st.delete(arg) : mode === 'get' ? st.get(arg) : st.getAll();
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+  }
+  const memBlobs = new Map(); // IndexedDB が使えない環境用
+  D.putBlob = (rec) => (db ? blobOp('put', rec) : Promise.resolve(memBlobs.set(rec.id, rec)));
+  D.getBlob = (id) => (db ? blobOp('get', id) : Promise.resolve(memBlobs.get(id) || null));
+  D.deleteBlob = (id) => (db ? blobOp('del', id) : Promise.resolve(memBlobs.delete(id)));
+  D.allBlobs = () => (db ? blobOp('all') : Promise.resolve([...memBlobs.values()]));
+
+  /** 全データの置き換え（バックアップからの復元・全削除・同期結果の反映） */
   D.replaceAll = async function (data) {
     const ops = [];
     STORES.forEach((s) => {
@@ -1205,6 +1255,527 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
 
 </script>
 <script>
+/* Googleログイン（Google Identity Services）と Google Drive API の呼び出し */
+(function (KB) {
+  'use strict';
+  const Dr = (KB.drive = {});
+
+  KB.config = Object.assign(
+    {
+      clientId: '284949620586-7pjv0b0p3ca2ude9c4hdkd5obltlmcdn.apps.googleusercontent.com',
+      // 同期が使える公開先（Google Cloud に登録した「承認済みの JavaScript 生成元」）
+      origins: ['https://tiger-whitemoon.github.io'],
+    },
+    KB.config || {}
+  );
+
+  const SCOPE_APPDATA = 'https://www.googleapis.com/auth/drive.appdata';
+  const SCOPE_FILE = 'https://www.googleapis.com/auth/drive.file';
+  const API = 'https://www.googleapis.com/drive/v3';
+  const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+  const TOKEN_KEY = 'kakeibo.driveToken';
+
+  Dr.NEED_LOGIN = 'NEED_LOGIN';
+  Dr.DATA_FILE = 'kakeibo-data.json';
+  Dr.RECEIPT_FOLDER = '家計簿レシート';
+
+  /** このページで同期が使えるか（Googleに登録した公開先、または動作確認用の localhost） */
+  Dr.available = () =>
+    typeof location !== 'undefined' &&
+    (KB.config.origins.includes(location.origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(location.origin));
+
+  /* ---------- ログイン ---------- */
+  let gisPromise = null;
+  Dr.loadGis = function () {
+    if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
+    if (gisPromise) return gisPromise;
+    gisPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'https://accounts.google.com/gsi/client';
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => { gisPromise = null; reject(new Error('Googleのログイン機能を読み込めませんでした（通信を確認してください）')); };
+      document.head.appendChild(s);
+      setTimeout(() => { if (!(window.google && google.accounts)) { gisPromise = null; reject(new Error('Googleのログイン機能の読み込みがタイムアウトしました')); } }, 15000);
+    });
+    return gisPromise;
+  };
+  Dr.gisReady = () => !!(window.google && google.accounts && google.accounts.oauth2);
+
+  function readToken() {
+    try {
+      const t = JSON.parse(localStorage.getItem(TOKEN_KEY) || 'null');
+      if (t && t.token && t.exp - 60000 > Date.now()) return t;
+    } catch (e) { /* 使えない環境 */ }
+    return null;
+  }
+  function saveToken(token, expiresIn) {
+    try { localStorage.setItem(TOKEN_KEY, JSON.stringify({ token, exp: Date.now() + (expiresIn || 3600) * 1000 })); } catch (e) { /* 無視 */ }
+    memToken = { token, exp: Date.now() + (expiresIn || 3600) * 1000 };
+  }
+  let memToken = null;
+  Dr.clearToken = () => {
+    memToken = null;
+    try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無視 */ }
+  };
+  Dr.hasToken = () => !!(readToken() || (memToken && memToken.exp - 60000 > Date.now()));
+  const currentToken = () => {
+    const t = readToken() || (memToken && memToken.exp - 60000 > Date.now() ? memToken : null);
+    return t && t.token;
+  };
+
+  /**
+   * アクセス用の鍵（トークン）を得る。
+   * interactive=false のときは保存済みの鍵だけを使い、なければ NEED_LOGIN を投げる。
+   * interactive=true はボタンを押した直後に呼ぶこと（ポップアップを開くため）。
+   */
+  Dr.getToken = function (interactive, opts) {
+    const t = currentToken();
+    if (t) return Promise.resolve(t);
+    if (!interactive) return Promise.reject(new Error(Dr.NEED_LOGIN));
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        const client = google.accounts.oauth2.initTokenClient({
+          client_id: KB.config.clientId,
+          scope: `${SCOPE_APPDATA} ${SCOPE_FILE}`,
+          callback: (r) => {
+            if (!r || r.error) return reject(new Error(r && r.error === 'access_denied' ? 'Googleでの許可がキャンセルされました' : 'Googleへのログインに失敗しました（' + (r && r.error) + '）'));
+            const ok = google.accounts.oauth2.hasGrantedAllScopes
+              ? google.accounts.oauth2.hasGrantedAllScopes(r, SCOPE_APPDATA, SCOPE_FILE) : true;
+            if (!ok) return reject(new Error('Googleドライブへのアクセスがすべて許可されていません。もう一度ログインし、2つのチェックをすべて入れてください'));
+            saveToken(r.access_token, r.expires_in);
+            resolve(r.access_token);
+          },
+          error_callback: (e) => reject(new Error(e && e.type === 'popup_closed' ? 'ログイン画面が閉じられました'
+            : e && e.type === 'popup_failed_to_open' ? 'ログイン画面を開けませんでした（ポップアップがブロックされた可能性があります）' : 'Googleへのログインに失敗しました')),
+        });
+        client.requestAccessToken({ prompt: opts && opts.consent ? 'consent' : '' });
+      };
+      if (Dr.gisReady()) start();
+      else Dr.loadGis().then(start, reject);
+    });
+  };
+
+  Dr.revoke = function () {
+    const t = currentToken();
+    Dr.clearToken();
+    if (t && Dr.gisReady() && google.accounts.oauth2.revoke) {
+      try { google.accounts.oauth2.revoke(t, () => {}); } catch (e) { /* 無視 */ }
+    }
+  };
+
+  /* ---------- Drive API ---------- */
+  async function call(method, url, opts) {
+    opts = opts || {};
+    const token = await Dr.getToken(false);
+    const headers = Object.assign({ Authorization: 'Bearer ' + token }, opts.headers || {});
+    let res;
+    try {
+      res = await fetch(url, { method, headers, body: opts.body });
+    } catch (e) {
+      const err = new Error('OFFLINE');
+      err.offline = true;
+      throw err;
+    }
+    if (res.status === 401) {
+      Dr.clearToken();
+      throw new Error(Dr.NEED_LOGIN);
+    }
+    if (!res.ok) {
+      let detail = '';
+      try { detail = (await res.json()).error.message; } catch (e) { /* 無視 */ }
+      const err = new Error(`Googleドライブでエラーが起きました（${res.status}${detail ? '：' + detail : ''}）`);
+      err.status = res.status;
+      throw err;
+    }
+    if (opts.raw) return res;
+    if (res.status === 204) return null;
+    return res.json();
+  }
+  const q = (s) => encodeURIComponent(s);
+  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+  function multipart(meta, data, mime) {
+    const b = 'kakeibo' + Math.random().toString(36).slice(2);
+    const body = new Blob([
+      `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`, JSON.stringify(meta),
+      `\r\n--${b}\r\nContent-Type: ${mime}\r\n\r\n`, data, `\r\n--${b}--`,
+    ]);
+    return { body, headers: { 'Content-Type': `multipart/related; boundary=${b}` } };
+  }
+
+  /* データファイル（アプリ専用の隠しフォルダ） */
+  Dr.findDataFile = async function () {
+    const r = await call('GET', `${API}/files?spaces=appDataFolder&q=${q(`name='${Dr.DATA_FILE}' and trashed=false`)}&fields=${q('files(id,version,modifiedTime)')}`);
+    return (r.files && r.files[0]) || null;
+  };
+  Dr.fileVersion = async (id) => (await call('GET', `${API}/files/${id}?fields=id,version`)).version;
+  Dr.readText = async (id) => (await call('GET', `${API}/files/${id}?alt=media`, { raw: true })).text();
+  Dr.createDataFile = async function (text) {
+    const m = multipart({ name: Dr.DATA_FILE, parents: ['appDataFolder'], mimeType: 'application/json' }, text, 'application/json');
+    return call('POST', `${UPLOAD}/files?uploadType=multipart&fields=id,version`, m);
+  };
+  Dr.updateDataFile = (id, text) =>
+    call('PATCH', `${UPLOAD}/files/${id}?uploadType=media&fields=id,version`, { body: text, headers: { 'Content-Type': 'application/json' } });
+  Dr.deleteFile = (id) => call('DELETE', `${API}/files/${id}`);
+
+  /* レシート（マイドライブの見えるフォルダ） */
+  Dr.findFolder = async function (name, parentId) {
+    const cond = `name='${esc(name)}' and mimeType='application/vnd.google-apps.folder' and trashed=false` + (parentId ? ` and '${parentId}' in parents` : '');
+    const r = await call('GET', `${API}/files?q=${q(cond)}&fields=${q('files(id)')}&spaces=drive`);
+    return (r.files && r.files[0] && r.files[0].id) || null;
+  };
+  Dr.createFolder = async function (name, parentId) {
+    const meta = { name, mimeType: 'application/vnd.google-apps.folder' };
+    if (parentId) meta.parents = [parentId];
+    return (await call('POST', `${API}/files?fields=id`, { body: JSON.stringify(meta), headers: { 'Content-Type': 'application/json' } })).id;
+  };
+  Dr.uploadFile = async function (blob, name, mime, parentId) {
+    const m = multipart({ name, mimeType: mime, parents: [parentId] }, blob, mime);
+    return call('POST', `${UPLOAD}/files?uploadType=multipart&fields=id,name,size`, m);
+  };
+  Dr.trashFile = (id) =>
+    call('PATCH', `${API}/files/${id}`, { body: JSON.stringify({ trashed: true }), headers: { 'Content-Type': 'application/json' } });
+  Dr.downloadBlob = async (id) => (await call('GET', `${API}/files/${id}?alt=media`, { raw: true })).blob();
+  Dr.viewUrl = (id) => `https://drive.google.com/file/d/${id}/view`;
+})(window.KB = window.KB || {});
+
+</script>
+<script>
+/* Googleドライブ同期（設計書「同期設計」）
+ * 端末の IndexedDB を主にし、ドライブのアプリ専用フォルダにある1つのファイルと合わせる。
+ * 同じ id のデータは updatedAt が新しい方を採用し、削除は deleted の印で伝える。 */
+(function (KB) {
+  'use strict';
+  const U = KB.util;
+  const S = (KB.sync = {});
+  const STORES = ['accounts', 'categories', 'transactions', 'snapshots'];
+  const PURGE_DAYS = 90;
+
+  /* ---------- 合わせる（純粋関数） ---------- */
+  S.merge = function (local, remote, nowIso) {
+    const cutoff = new Date(new Date(nowIso).getTime() - PURGE_DAYS * 864e5).toISOString();
+    const out = {};
+    STORES.forEach((s) => {
+      const map = new Map();
+      (local[s] || []).forEach((r) => map.set(r.id, r));
+      (remote[s] || []).forEach((r) => {
+        const cur = map.get(r.id);
+        if (!cur || (r.updatedAt || '') > (cur.updatedAt || '')) map.set(r.id, r);
+      });
+      out[s] = [...map.values()].filter((r) => !(r.deleted && (r.updatedAt || '') < cutoff));
+    });
+    return out;
+  };
+  const canon = (d) => STORES.map((s) => JSON.stringify((d[s] || []).slice().sort((a, b) => (a.id < b.id ? -1 : 1)))).join('\n');
+  S.sameData = (a, b) => canon(a) === canon(b);
+  const current = () => {
+    const o = {};
+    STORES.forEach((s) => (o[s] = KB.state[s].slice()));
+    return o;
+  };
+  const toJSON = (d) => JSON.stringify(Object.assign({ app: 'kakeibo', version: 1, exportedAt: U.now() }, d));
+
+  /**
+   * 端末とドライブで同じ種類・同じ名前のカテゴリがあれば、ドライブ側に寄せる。
+   * 端末側のカテゴリには削除印を付け、その取引のカテゴリをドライブ側に付け替える。
+   */
+  S.unifyCategories = function (local, remote, nowIso) {
+    const key = (c) => c.kind + '\u0000' + c.name;
+    const rmap = new Map();
+    (remote.categories || []).filter((c) => !c.deleted).forEach((c) => { if (!rmap.has(key(c))) rmap.set(key(c), c.id); });
+    const swap = new Map();
+    (local.categories || []).filter((c) => !c.deleted).forEach((c) => {
+      const rid = rmap.get(key(c));
+      if (rid && rid !== c.id) swap.set(c.id, rid);
+    });
+    if (!swap.size) return local;
+    return Object.assign({}, local, {
+      categories: local.categories.map((c) => (swap.has(c.id) ? Object.assign({}, c, { deleted: true, updatedAt: nowIso }) : c)),
+      transactions: local.transactions.map((t) => (swap.has(t.categoryId) ? Object.assign({}, t, { categoryId: swap.get(t.categoryId), updatedAt: nowIso }) : t)),
+    });
+  };
+
+  /* ---------- 状態 ---------- */
+  const setting = (k) => KB.state.settings[k];
+  S.enabled = () => !!setting('syncEnabled') && KB.drive.available();
+  S.status = 'off';
+  S.message = '';
+  S.pendingBlobs = 0;
+  const listeners = [];
+  S.onStatus = (fn) => listeners.push(fn);
+  const notify = () => listeners.forEach((fn) => { try { fn(); } catch (e) { console.error(e); } });
+  function setStatus(st, msg) {
+    S.status = st;
+    S.message = msg || '';
+    notify();
+  }
+  /** 未同期の件数（前回の同期より後に変更したデータ＋未送信のレシート＋ゴミ箱へ移す予定のレシート） */
+  S.pendingCount = function () {
+    if (!S.enabled()) return 0;
+    const last = setting('lastSyncAt') || '';
+    let n = 0;
+    STORES.forEach((s) => KB.state[s].forEach((r) => { if ((r.updatedAt || '') > last) n++; }));
+    return n + S.pendingBlobs + (setting('pendingTrash') || []).length;
+  };
+  S.refreshPending = async () => {
+    S.pendingBlobs = (await KB.db.allBlobs()).length;
+    notify();
+  };
+
+  /* ---------- 同期の実行 ---------- */
+  let timer = null, running = false, again = false;
+  S.schedule = function (delay) {
+    if (!S.enabled()) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => S.run(false), delay == null ? 5000 : delay);
+    S.refreshPending();
+  };
+
+  /** interactive=true はボタン操作から（必要ならGoogleのログイン画面を出す） */
+  S.run = async function (interactive) {
+    if (!S.enabled()) return false;
+    if (running) { again = true; return false; }
+    running = true;
+    setStatus('syncing');
+    let ok = false;
+    try {
+      await KB.drive.getToken(!!interactive);
+      await uploadReceipts();
+      await processTrash();
+      await syncData();
+      setStatus('idle');
+      ok = true;
+    } catch (e) {
+      if (e.message === KB.drive.NEED_LOGIN) setStatus('login');
+      else if (e.offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) setStatus('offline');
+      else { console.error(e); setStatus('error', e.message); }
+    } finally {
+      running = false;
+      await S.refreshPending();
+      if (again) { again = false; S.schedule(1000); }
+    }
+    return ok;
+  };
+
+  async function syncData() {
+    const Dr = KB.drive;
+    const startedAt = U.now();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const f = await Dr.findDataFile();
+      let remote = {};
+      if (f) {
+        const parsed = KB.io.parseBackup(await Dr.readText(f.id));
+        if (parsed.error) throw new Error('ドライブのデータを読めませんでした（' + parsed.error + '）');
+        remote = parsed.data;
+      }
+      // 読み込み中に端末で入力された分も含めて合わせる
+      const merged = S.merge(current(), remote, startedAt);
+      if (!S.sameData(merged, current())) {
+        await KB.db.replaceAll(merged);
+        if (S.onApplied) S.onApplied();
+      }
+      if (f && S.sameData(merged, remote)) break; // ドライブ側は変更なし
+      const text = toJSON(merged);
+      if (f) {
+        // 読み込んだ後に別の端末が書き込んでいたら、最初からやり直す
+        if (String(await Dr.fileVersion(f.id)) !== String(f.version)) continue;
+        await Dr.updateDataFile(f.id, text);
+      } else await Dr.createDataFile(text);
+      break;
+    }
+    let maxUpd = startedAt;
+    STORES.forEach((s) => KB.state[s].forEach((r) => { if ((r.updatedAt || '') > maxUpd && (r.updatedAt || '') <= U.now()) maxUpd = r.updatedAt; }));
+    await KB.db.setSetting('lastSyncAt', maxUpd);
+  }
+
+  /* ---------- レシート ---------- */
+  async function folderId(key, name, parentKey) {
+    const Dr = KB.drive;
+    const folders = Object.assign({}, setting('driveFolders') || {});
+    if (folders[key]) return folders[key];
+    const parent = parentKey ? folders[parentKey] : null;
+    let id = await Dr.findFolder(name, parent);
+    if (!id) id = await Dr.createFolder(name, parent);
+    folders[key] = id;
+    await KB.db.setSetting('driveFolders', folders);
+    return id;
+  }
+  async function monthFolder(date) {
+    await folderId('root', KB.drive.RECEIPT_FOLDER, null);
+    return folderId('m' + U.ym(date), U.ym(date), 'root');
+  }
+
+  async function uploadReceipts() {
+    const blobs = await KB.db.allBlobs();
+    for (const b of blobs) {
+      const tx = KB.state.transactions.find((t) => t.id === b.txId);
+      const rc = tx && !tx.deleted && (tx.receipts || []).find((r) => r.id === b.id);
+      if (!rc || rc.fileId) { await KB.db.deleteBlob(b.id); continue; } // 取引が消えた・送信済み
+      let res;
+      try {
+        res = await KB.drive.uploadFile(b.blob, rc.name, rc.mime, await monthFolder(tx.date));
+      } catch (e) {
+        if (e.status !== 404) throw e;
+        await KB.db.setSetting('driveFolders', {}); // フォルダが消されていたら作り直す
+        res = await KB.drive.uploadFile(b.blob, rc.name, rc.mime, await monthFolder(tx.date));
+      }
+      const latest = KB.state.transactions.find((t) => t.id === b.txId);
+      const receipts = (latest.receipts || []).map((r) => (r.id === b.id ? Object.assign({}, r, { fileId: res.id }) : r));
+      await KB.db.save('transactions', Object.assign({}, latest, { receipts }));
+      await KB.db.deleteBlob(b.id);
+    }
+  }
+
+  async function processTrash() {
+    let list = (setting('pendingTrash') || []).slice();
+    while (list.length) {
+      try { await KB.drive.trashFile(list[0]); } catch (e) { if (e.status !== 404 && e.status !== 403) throw e; }
+      list = list.slice(1);
+      await KB.db.setSetting('pendingTrash', list);
+    }
+  }
+  S.queueTrash = async (fileIds) => {
+    if (!fileIds.length) return;
+    await KB.db.setSetting('pendingTrash', (setting('pendingTrash') || []).concat(fileIds));
+    S.schedule(1000);
+  };
+
+  /* ---------- 始める・やめる ---------- */
+  /**
+   * 同期を始める（ボタン操作から呼ぶ）。
+   * 端末とドライブの両方にデータがあるときは ask() で「合わせる／ドライブ／この端末」を選ぶ。
+   */
+  S.enable = async function (ask) {
+    const Dr = KB.drive;
+    await Dr.getToken(true);
+    const f = await Dr.findDataFile();
+    const alive = (d) => (d.accounts || []).some((a) => !a.deleted);
+    const local = current();
+    if (f) {
+      const parsed = KB.io.parseBackup(await Dr.readText(f.id));
+      if (parsed.error) throw new Error('ドライブのデータを読めませんでした（' + parsed.error + '）');
+      const remote = parsed.data;
+      if (alive(local) && alive(remote)) {
+        const choice = await ask();
+        if (!choice) return false;
+        if (choice === 'drive') await KB.db.replaceAll(S.merge({}, remote, U.now()));
+        else if (choice === 'local') await Dr.updateDataFile(f.id, toJSON(local));
+        else {
+          // 合わせる：同じ名前のカテゴリ（初期カテゴリなど）は1つにまとめる
+          await KB.db.replaceAll(S.merge(S.unifyCategories(current(), remote, U.now()), remote, U.now()));
+        }
+      } else if (alive(remote)) await KB.db.replaceAll(S.merge({}, remote, U.now()));
+    }
+    await KB.db.setSetting('syncEnabled', true);
+    await KB.db.setSetting('lastSyncAt', '');
+    await S.run(false);
+    return true;
+  };
+
+  /** 新しい端末で、ドライブのデータから始める */
+  S.startFromDrive = async function () {
+    const Dr = KB.drive;
+    await Dr.getToken(true);
+    const f = await Dr.findDataFile();
+    if (!f) throw new Error('Googleドライブに家計簿のデータがありません。先に、使っている端末の「設定」で同期を始めてください');
+    const parsed = KB.io.parseBackup(await Dr.readText(f.id));
+    if (parsed.error) throw new Error('ドライブのデータを読めませんでした（' + parsed.error + '）');
+    await KB.db.replaceAll(S.merge({}, parsed.data, U.now()));
+    await KB.db.setSetting('syncEnabled', true);
+    await KB.db.setSetting('lastSyncAt', U.now());
+    setStatus('idle');
+    return true;
+  };
+
+  /** 同期をやめる。deleteRemote=true ならドライブのデータファイルも削除（レシート画像は残す） */
+  S.disable = async function (deleteRemote) {
+    const Dr = KB.drive;
+    if (deleteRemote) {
+      await Dr.getToken(true);
+      const f = await Dr.findDataFile();
+      if (f) await Dr.deleteFile(f.id);
+    }
+    Dr.revoke();
+    await KB.db.setSetting('syncEnabled', false);
+    await KB.db.setSetting('driveFolders', {});
+    setStatus('off');
+  };
+})(typeof window !== 'undefined' ? (window.KB = window.KB || {}) : (globalThis.KB = globalThis.KB || {}));
+
+</script>
+<script>
+/* レシート添付（設計書「レシート添付」）：画像の縮小・ファイル名・表示用URL */
+(function (KB) {
+  'use strict';
+  const U = KB.util;
+  const R = (KB.receipts = {});
+  R.MAX = 5;                       // 1取引あたり
+  R.MAX_BYTES = 10 * 1024 * 1024;  // PDF・縮小できない画像の上限
+  R.LONG_EDGE = 1600;              // 画像の長辺（文字が読める大きさ）
+
+  /** 添付するファイルを整える：画像は長辺1600pxのJPEGに縮小、PDFはそのまま */
+  R.prepare = async function (file) {
+    const type = file.type || '';
+    if (type === 'application/pdf' || /\.pdf$/i.test(file.name || '')) {
+      if (file.size > R.MAX_BYTES) throw new Error('PDFが大きすぎます（10MBまで）');
+      return { blob: file, mime: 'application/pdf', ext: 'pdf' };
+    }
+    if (type && !type.startsWith('image/')) throw new Error('画像かPDFを選んでください');
+    try {
+      const bmp = await createImageBitmap(file);
+      const scale = Math.min(1, R.LONG_EDGE / Math.max(bmp.width, bmp.height));
+      const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bmp, 0, 0, w, h);
+      if (bmp.close) bmp.close();
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.82));
+      if (!blob) throw new Error('変換できません');
+      return { blob, mime: 'image/jpeg', ext: 'jpg' };
+    } catch (e) {
+      // ブラウザが読めない形式（HEIC等）はそのまま送る
+      if (file.size > R.MAX_BYTES) throw new Error('この画像は読み込めず、そのまま送るには大きすぎます（10MBまで）');
+      const ext = (file.name || '').split('.').pop().toLowerCase() || 'img';
+      return { blob: file, mime: type || 'application/octet-stream', ext };
+    }
+  };
+
+  /** ドライブでのファイル名：利用日_カテゴリ_金額_短いID.拡張子（例 2026-11-18_食費_1200円_a1b2.jpg） */
+  R.fileName = function (tx, label, ext) {
+    const safe = (s) => String(s || '').replace(/[\\/:*?"<>|\s]+/g, '').slice(0, 20);
+    return `${tx.date}_${safe(label) || '取引'}_${tx.amount}円_${U.uuid().slice(0, 4)}.${ext}`;
+  };
+
+  /* 表示用URL（端末にある画像はそのまま、送信済みはドライブから取得して覚えておく） */
+  const cache = new Map();
+  R.url = async function (rc) {
+    if (cache.has(rc.id)) return cache.get(rc.id);
+    let blob = null;
+    const local = await KB.db.getBlob(rc.id);
+    if (local) blob = local.blob;
+    else if (rc.fileId && KB.drive.hasToken()) {
+      try { blob = await KB.drive.downloadBlob(rc.fileId); } catch (e) { return null; }
+    }
+    if (!blob) return null;
+    const url = URL.createObjectURL(blob);
+    cache.set(rc.id, url);
+    return url;
+  };
+  R.remember = (id, blob) => {
+    const url = URL.createObjectURL(blob);
+    cache.set(id, url);
+    return url;
+  };
+  R.isImage = (rc) => /^image\//.test(rc.mime || '');
+})(window.KB = window.KB || {});
+
+</script>
+<script>
 /* 画面切替・共通部品 */
 (function (KB) {
   'use strict';
@@ -1250,6 +1821,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
     ).join('');
     const active = nav.querySelector('.active');
     if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    UI.updateSync();
     try {
       view(root, params);
     } catch (e) {
@@ -1348,6 +1920,63 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
         el.focus();
       });
     });
+  };
+
+  /** 複数の選択肢から選ぶダイアログ → Promise<value | null> */
+  UI.choose = function (message, options) {
+    return new Promise((resolve) => {
+      const d = makeDialog('dlg-confirm');
+      d.className = 'confirm';
+      d.innerHTML = `<div class="dlg"><div class="dlg-body"><p class="confirm-msg">${U.esc(message).replace(/\n/g, '<br>')}</p>
+        <div class="choices">${options.map((o, i) => `<button type="button" class="btn ${o.primary ? 'primary' : ''}" data-i="${i}">
+          <b>${U.esc(o.label)}</b>${o.note ? `<small>${U.esc(o.note)}</small>` : ''}</button>`).join('')}
+        <button type="button" class="btn ghost" data-cancel>キャンセル</button></div></div></div>`;
+      const done = (v) => { d.close(); resolve(v); };
+      d.querySelectorAll('[data-i]').forEach((b) => (b.onclick = () => done(options[+b.dataset.i].value)));
+      d.querySelector('[data-cancel]').onclick = () => done(null);
+      d.oncancel = (e) => { e.preventDefault(); done(null); };
+      d.showModal();
+    });
+  };
+
+  /** 画像・PDFの表示（入力ダイアログの上に重ねる） */
+  UI.viewer = function (o) {
+    const d = makeDialog('dlg-view');
+    d.className = 'viewer';
+    const drive = o.driveId ? `<a class="btn small" href="${KB.drive.viewUrl(o.driveId)}" target="_blank" rel="noopener">Googleドライブで開く</a>` : '';
+    const body = !o.url ? '<p class="empty">表示するには、Googleドライブ同期でログインしてください。</p>'
+      : /^image\//.test(o.mime) ? `<img src="${o.url}" alt="${U.esc(o.name || 'レシート')}">`
+      : `<p><a class="btn" href="${o.url}" target="_blank" rel="noopener">PDFを開く</a></p>`;
+    d.innerHTML = `<div class="dlg"><div class="dlg-head"><h2>${U.esc(o.name || 'レシート')}</h2><button type="button" class="icon-btn" data-x aria-label="閉じる">×</button></div>
+      <div class="dlg-body viewer-body">${body}<div class="actions">${drive}</div></div></div>`;
+    d.querySelector('[data-x]').onclick = () => d.close();
+    d.onclick = (e) => { if (e.target === d) d.close(); };
+    d.showModal();
+  };
+
+  /** ヘッダーの同期状態 */
+  UI.updateSync = function () {
+    const b = document.getElementById('sync-btn');
+    if (!b) return;
+    const S = KB.sync;
+    if (!S || !S.enabled() || !KB.live().data.accounts.length) { b.hidden = true; return; }
+    b.hidden = false;
+    const n = S.pendingCount();
+    const last = KB.state.settings.lastSyncAt;
+    const t = last ? new Date(last) : null;
+    const hm = t ? `${t.getHours()}:${U.pad(t.getMinutes())}` : '';
+    const map = {
+      syncing: ['同期中…', 'busy'],
+      login: ['押して同期' + (n ? `（未同期 ${n}件）` : ''), 'warn'],
+      offline: ['オフライン' + (n ? `（未同期 ${n}件）` : ''), 'warn'],
+      error: ['同期エラー', 'bad'],
+      idle: [n ? `未同期 ${n}件` : `同期済 ${hm}`, n ? 'warn' : 'ok'],
+      off: [n ? `未同期 ${n}件` : '同期', 'warn'],
+    };
+    const [label, cls] = map[S.status] || map.off;
+    b.textContent = label;
+    b.className = 'sync-btn ' + cls;
+    b.title = S.status === 'error' ? S.message : 'Googleドライブと同期します';
   };
 
   UI.toast = function (msg, kind) {
@@ -1510,6 +2139,8 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
         <small class="warn" data-warn="wd-bank" hidden>このカードは引き落とし口座が未設定です。「設定」で引き落とし口座を選ぶと、引き落とし日に銀行の残高から自動で引かれます。</small>
         <small class="err" data-err="withdrawDate" hidden></small></label>
       <label class="field"><span>メモ</span><input type="text" name="memo" value="${U.esc(t.memo || '')}" maxlength="200"></label>
+      <div class="field" data-rc-field><span>レシート</span><div class="rc-list" data-rc-list></div>
+        <small class="hint" data-rc-hint></small><input type="file" accept="image/*,application/pdf" multiple hidden data-rc-input></div>
       <div class="actions">
         ${isEdit ? '<button type="button" class="btn danger-ghost" data-act="delete">削除</button><span class="spacer"></span>' : ''}
         <button type="button" class="btn" data-close>キャンセル</button>
@@ -1573,6 +2204,62 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
         refresh();
         if (!isEdit) setTimeout(() => $('amount').focus(), 50);
 
+        /* ---------- レシート ---------- */
+        const RC = KB.receipts, SY = KB.sync;
+        const syncOn = !!(SY && SY.enabled());
+        let receipts = (t.receipts || []).map((r) => Object.assign({}, r));
+        const fresh = new Map(); // 新しく添付した分：id → { blob, mime, ext }
+        const removed = [];
+        const rcList = f.querySelector('[data-rc-list]');
+        const rcInput = f.querySelector('[data-rc-input]');
+        const rcHint = f.querySelector('[data-rc-hint]');
+        const rcUrl = (r) => (fresh.has(r.id) ? Promise.resolve(RC.remember(r.id, fresh.get(r.id).blob)) : RC.url(r));
+        const renderRc = () => {
+          rcList.innerHTML = receipts.map((r) => `<div class="rc-tile" title="${U.esc(r.name || '新しい添付')}">
+              <button type="button" class="rc-thumb" data-rc-open="${r.id}" aria-label="レシートを表示">${RC.isImage(r) ? '<span class="rc-ph">…</span>' : '<span class="rc-pdf">PDF</span>'}</button>
+              ${!r.fileId ? `<span class="rc-badge">${fresh.has(r.id) ? '保存前' : '未送信'}</span>` : ''}
+              <button type="button" class="rc-del" data-rc-del="${r.id}" aria-label="添付を外す">×</button></div>`).join('') +
+            (syncOn && receipts.length < RC.MAX ? '<button type="button" class="rc-add" data-rc-add>＋<span>レシートを添付</span></button>' : '');
+          rcHint.textContent = syncOn
+            ? `画像は文字が読める大きさに縮小し、あなたのGoogleドライブの「家計簿レシート」フォルダに保存します（${RC.MAX}枚まで）。`
+            : 'レシートの添付は、「設定」でGoogleドライブ同期を始めると使えます。';
+          receipts.forEach((r) => {
+            if (!RC.isImage(r)) return;
+            rcUrl(r).then((url) => {
+              const b = rcList.querySelector(`[data-rc-open="${r.id}"]`);
+              if (b) b.innerHTML = url ? `<img src="${url}" alt="">` : '<span class="rc-ph">画像</span>';
+            });
+          });
+          const add = rcList.querySelector('[data-rc-add]');
+          if (add) add.onclick = () => rcInput.click();
+          rcList.querySelectorAll('[data-rc-del]').forEach((b) => (b.onclick = () => {
+            const r = receipts.find((x) => x.id === b.dataset.rcDel);
+            receipts = receipts.filter((x) => x !== r);
+            if (fresh.has(r.id)) fresh.delete(r.id);
+            else removed.push(r);
+            renderRc();
+          }));
+          rcList.querySelectorAll('[data-rc-open]').forEach((b) => (b.onclick = async () => {
+            const r = receipts.find((x) => x.id === b.dataset.rcOpen);
+            UI.viewer({ url: await rcUrl(r), mime: r.mime, name: r.name || '新しい添付', driveId: r.fileId });
+          }));
+        };
+        rcInput.onchange = async () => {
+          const files = [...rcInput.files];
+          rcInput.value = '';
+          for (const file of files) {
+            if (receipts.length >= RC.MAX) { UI.toast(`添付は${RC.MAX}枚までです`); break; }
+            try {
+              const p = await RC.prepare(file);
+              const id = U.uuid();
+              fresh.set(id, p);
+              receipts.push({ id, fileId: '', name: '', mime: p.mime, ext: p.ext, size: p.blob.size, addedAt: U.now() });
+            } catch (e) { UI.toast(e.message, 'error'); }
+          }
+          renderRc();
+        };
+        renderRc();
+
         const collect = () => {
           ['date', 'amount', 'accountId', 'toAccountId', 'categoryId', 'withdrawDate'].forEach((n) => UI.fieldError(f, n, ''));
           let ok = true;
@@ -1614,7 +2301,23 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
             const yes = await UI.confirm('このカードは引き落とし日に自動で銀行から引かれます。\n振替も入れると二重に引かれた計算になります。保存しますか？', { okLabel: '保存する' });
             if (!yes) return;
           }
-          const ok = await UI.guard(() => D.save('transactions', rec));
+          const gone = removed.filter((r) => r.fileId);
+          if (gone.length && !(await UI.confirm(`外したレシート ${gone.length}枚は、Googleドライブのゴミ箱へ移します（30日間はドライブで戻せます）。`, { okLabel: '保存する' }))) return;
+          const label = rec.type === 'transfer' ? '振替' : (model.catById.get(rec.categoryId) || {}).name;
+          rec.receipts = receipts.map((r) => {
+            const o = Object.assign({}, r);
+            if (!o.name) o.name = RC.fileName(rec, label, o.ext || 'jpg');
+            delete o.ext;
+            return o;
+          });
+          if (!rec.receipts.length) delete rec.receipts;
+          const ok = await UI.guard(async () => {
+            await D.save('transactions', rec);
+            for (const [id, p] of fresh) await D.putBlob({ id, txId: rec.id, blob: p.blob, mime: p.mime });
+            for (const r of removed.filter((x) => !x.fileId)) await D.deleteBlob(r.id);
+            if (SY) await SY.queueTrash(gone.map((r) => r.fileId));
+            if (SY && fresh.size) SY.schedule(1000);
+          });
           if (!ok) return;
           memory.type = rec.type;
           memory.date = rec.date;
@@ -1636,8 +2339,14 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
         const del = f.querySelector('[data-act=delete]');
         if (del)
           del.onclick = async () => {
-            if (!(await UI.confirm('この取引を削除しますか？', { okLabel: '削除', danger: true }))) return;
-            if (await UI.guard(() => D.remove('transactions', existing))) {
+            const rcs = existing.receipts || [];
+            const msg = rcs.length ? `この取引を削除しますか？\n添付したレシート ${rcs.length}枚も、Googleドライブのゴミ箱へ移します。` : 'この取引を削除しますか？';
+            if (!(await UI.confirm(msg, { okLabel: '削除', danger: true }))) return;
+            if (await UI.guard(async () => {
+              await D.remove('transactions', existing);
+              for (const r of rcs.filter((x) => !x.fileId)) await D.deleteBlob(r.id);
+              if (KB.sync) await KB.sync.queueTrash(rcs.filter((x) => x.fileId).map((x) => x.fileId));
+            })) {
               close();
               UI.render();
               UI.toast('削除しました');
@@ -1923,10 +2632,11 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
         const unset = C.isUnset(t, model.accById);
         const wd = t.withdrawDate && acc && acc.kind === 'credit' ? `<span class="tag">引落 ${U.md(t.withdrawDate)}</span>`
           : unset ? '<span class="tag bad">引落日 未設定</span>' : '';
+        const rcTag = t.receipts && t.receipts.length ? `<span class="tag rc">レシート${t.receipts.length > 1 ? t.receipts.length : ''}</span>` : '';
         const msg = unset && wdMessage ? '<div class="wd-missing">引き落とし日が未設定です。分かり次第後日入力してください。</div>' : '';
         return `<tr data-tx="${t.id}" class="clickable ${unset && wdMessage ? 'row-warn' : ''}">
           <td class="nowrap">${U.mdw(t.date)}</td>
-          <td>${txLabel(model, t)} ${wd}${t.memo ? `<div class="sub">${U.esc(t.memo)}</div>` : ''}${msg}<div class="sub show-sm">${U.esc(acc ? acc.name : '')}</div></td>
+          <td>${txLabel(model, t)} ${wd}${rcTag}${t.memo ? `<div class="sub">${U.esc(t.memo)}</div>` : ''}${msg}<div class="sub show-sm">${U.esc(acc ? acc.name : '')}</div></td>
           <td class="hide-sm">${U.esc(acc ? acc.name : '')}</td>
           <td class="r nowrap">${txAmount(t)}</td></tr>`;
       }).join('')}</tbody></table>`;
@@ -1958,6 +2668,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
         <div class="actions"><button type="submit" class="btn primary">はじめる</button></div>
       </form>
       <p class="hint">以前のバックアップがある場合は <a href="#" id="setup-restore">バックアップから復元</a></p>
+      ${KB.drive.available() ? '<p class="hint">別の端末でGoogleドライブ同期を使っている場合は <a href="#" id="setup-drive">Googleドライブのデータで始める</a></p>' : ''}
       <input type="file" id="setup-file" accept=".json,application/json" hidden>
     </div>`;
     const f = root.querySelector('#setup-form');
@@ -1983,6 +2694,18 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
     });
     const file = root.querySelector('#setup-file');
     root.querySelector('#setup-restore').onclick = (e) => { e.preventDefault(); file.click(); };
+    const fromDrive = root.querySelector('#setup-drive');
+    if (fromDrive) {
+      KB.drive.loadGis().catch(() => {});
+      fromDrive.onclick = async (e) => {
+        e.preventDefault();
+        try {
+          await KB.sync.startFromDrive();
+          UI.go('');
+          UI.toast('Googleドライブのデータを読み込みました');
+        } catch (err) { UI.toast(err.message, 'error'); }
+      };
+    }
     file.onchange = () => V.restoreFromFile(file);
   };
 
@@ -2216,6 +2939,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
       );
       if (!yes) return;
       if (await UI.guard(() => D.replaceAll(res.data))) {
+        if (KB.sync && KB.sync.enabled()) KB.sync.schedule(500);
         UI.go('');
         UI.toast('復元しました');
       }
@@ -2416,6 +3140,65 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
     });
   };
 
+  /* ---------- Googleドライブ同期（設定画面の一部） ---------- */
+  function syncSection() {
+    const Dr = KB.drive, S = KB.sync;
+    if (!Dr.available())
+      return `<h2>Googleドライブ同期</h2><p>このページでは同期を使えません。公開ページ（<a href="https://tiger-whitemoon.github.io/kakeibo/">https://tiger-whitemoon.github.io/kakeibo/</a>）で使えます。</p>`;
+    if (!S.enabled())
+      return `<h2>Googleドライブ同期</h2>
+        <p>あなたのGoogleドライブを使って、スマホとPCで同じ家計簿を使えるようにします。レシートの添付もできるようになります。</p>
+        <ul class="plain">
+          <li>家計簿のデータは、あなたのドライブの中の「このアプリ専用の見えない場所」に保存します。</li>
+          <li>レシート画像は、ドライブの「家計簿レシート」フォルダに保存します。</li>
+          <li>このアプリが扱えるのは、上の2つだけです。ドライブの他のファイルは見えません。配布者がデータを受け取ることもありません。</li>
+        </ul>
+        <div class="actions left"><button class="btn primary" id="sync-start">Googleドライブ同期を始める</button></div>`;
+    const last = KB.state.settings.lastSyncAt;
+    const n = S.pendingCount();
+    const st = { syncing: '同期中…', login: 'ログインが必要です（「今すぐ同期」を押してください）', offline: 'オフラインです', error: 'エラー：' + U.esc(S.message), idle: '同期できています', off: '待機中' }[S.status] || '';
+    return `<h2>Googleドライブ同期</h2>
+      <table class="kv"><tr><th>状態</th><td class="r">${st}</td></tr>
+        <tr><th>最後の同期</th><td class="r">${last ? `${U.ymd(last.slice(0, 10))} ${new Date(last).toTimeString().slice(0, 5)}` : 'まだありません'}</td></tr>
+        <tr><th>未同期</th><td class="r">${n ? `${n}件` : 'なし'}</td></tr></table>
+      <p class="hint">入力すると数秒後に自動で同期します。Googleのログインは約1時間で切れるので、切れたら上の「押して同期」か「今すぐ同期」を押してください。</p>
+      <div class="actions left wrap"><button class="btn primary" id="sync-now">今すぐ同期</button><button class="btn danger-ghost" id="sync-stop">同期をやめる</button></div>`;
+  }
+  function bindSync(root) {
+    const S = KB.sync;
+    if (KB.drive.available()) KB.drive.loadGis().catch(() => {});
+    const start = root.querySelector('#sync-start');
+    if (start) start.onclick = async () => {
+      const ask = () => UI.choose('この端末とGoogleドライブの両方に家計簿のデータがあります。どうしますか？', [
+        { value: 'merge', label: '合わせる（おすすめ）', note: '両方のデータを1つにまとめます', primary: true },
+        { value: 'drive', label: 'ドライブのデータを使う', note: 'この端末のデータはドライブのもので置き換わります' },
+        { value: 'local', label: 'この端末のデータを使う', note: 'ドライブのデータをこの端末のもので置き換えます' },
+      ]);
+      try {
+        const ok = await S.enable(ask);
+        UI.render();
+        if (ok) UI.toast(S.status === 'idle' ? 'Googleドライブ同期を始めました' : '同期を始めましたが、まだ完了していません（' + (S.message || S.status) + '）', S.status === 'idle' ? '' : 'error');
+      } catch (e) { UI.toast(e.message, 'error'); }
+    };
+    const now = root.querySelector('#sync-now');
+    if (now) now.onclick = async () => {
+      const ok = await S.run(true);
+      UI.render();
+      UI.toast(ok ? '同期しました' : S.status === 'offline' ? 'オフラインのため同期できません' : (S.message || '同期できませんでした'), ok ? '' : 'error');
+    };
+    const stop = root.querySelector('#sync-stop');
+    if (stop) stop.onclick = async () => {
+      await S.refreshPending();
+      const warn = S.pendingBlobs ? `\n\nまだドライブに送っていないレシートが ${S.pendingBlobs}枚あります。先に「今すぐ同期」をおすすめします。` : '';
+      const v = await UI.choose('Googleドライブ同期をやめますか？この端末のデータはそのまま残ります。' + warn, [
+        { value: 'keep', label: '同期だけやめる', note: 'ドライブのデータは残します（あとで再開できます）', primary: true },
+        { value: 'delete', label: 'ドライブのデータも削除してやめる', note: 'レシート画像はドライブに残ります' },
+      ]);
+      if (!v) return;
+      try { await S.disable(v === 'delete'); UI.render(); UI.toast('同期をやめました'); } catch (e) { UI.toast(e.message, 'error'); }
+    };
+  }
+
   /* ================= 設定 ================= */
   V.config = function (root) {
     const { data } = KB.live();
@@ -2443,8 +3226,9 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
           <table class="list"><tbody>${accRows}</tbody></table></section>
         <section class="card"><h2>カテゴリ</h2>${catBlock('expense', '支出')}${catBlock('income', '収入')}</section>
       </div>
+      <section class="card" id="sync-card">${syncSection()}</section>
       <section class="card"><h2>データ</h2>
-        <p>データはこのブラウザの中にだけ保存されています。ブラウザのデータ削除や機種変更に備えて、定期的にバックアップを保存してください。</p>
+        <p>${KB.sync && KB.sync.enabled() ? 'データはこの端末とGoogleドライブに保存されています。念のため、ときどきバックアップも保存してください。' : 'データはこのブラウザの中にだけ保存されています。ブラウザのデータ削除や機種変更に備えて、定期的にバックアップを保存してください。'}</p>
         <p class="muted">最後のバックアップ：${lb ? U.ymd(lb.slice(0, 10)) : 'まだありません'}</p>
         <div class="actions left wrap">
           <button class="btn primary" id="bk-save">バックアップを保存（JSON）</button>
@@ -2457,9 +3241,10 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
         <button class="btn danger-ghost" id="wipe">全データを削除</button>
       </section>
       <section class="card"><h2>このアプリについて</h2>
-        <p>家計簿 試用版 v1（同期なし）。${D.persistent ? '' : '<b class="neg">このブラウザではデータを保存できないため、閉じると消えます。</b>'}</p>
+        <p>家計簿 v1.5（Googleドライブ同期・レシート添付・カレンダー）。${D.persistent ? '' : '<b class="neg">このブラウザではデータを保存できないため、閉じると消えます。</b>'}</p>
         <p><a href="test.html" target="_blank" rel="noopener">残高計算の自動テストを開く</a></p>
       </section>`;
+    bindSync(root);
     root.querySelector('#acc-new').onclick = () => A.openAccount();
     root.querySelectorAll('[data-acc]').forEach((b) => (b.onclick = () => A.openAccount(data.accounts.find((a) => a.id === b.dataset.acc))));
     root.querySelectorAll('[data-cat]').forEach((b) => (b.onclick = () => A.openCategory(data.categories.find((c) => c.id === b.dataset.cat))));
@@ -2481,9 +3266,14 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
     file.onchange = () => V.restoreFromFile(file);
     root.querySelector('#csv-all').onclick = () => U.download(`全取引_${U.todayStr()}.csv`, IO.transactionsCSV());
     root.querySelector('#wipe').onclick = async () => {
-      if (!(await UI.confirm('全データを削除します。元に戻せません。\n先にバックアップを保存しましたか？', { okLabel: '削除する', danger: true }))) return;
+      const syncing = KB.sync && KB.sync.enabled();
+      if (!(await UI.confirm('全データを削除します。元に戻せません。\n先にバックアップを保存しましたか？' + (syncing ? '\n\nGoogleドライブ同期中のため、ドライブと他の端末のデータも削除されます。' : ''), { okLabel: '削除する', danger: true }))) return;
       if (!(await UI.confirm('本当に削除しますか？', { okLabel: '全データを削除', danger: true }))) return;
-      if (await UI.guard(() => D.replaceAll({}))) { UI.go(''); UI.toast('全データを削除しました'); }
+      // 同期中は削除印を付けて他の端末にも伝える
+      const wipe = syncing
+        ? () => D.removeMany(['accounts', 'categories', 'transactions', 'snapshots'].flatMap((s) => KB.state[s].filter((r) => !r.deleted).map((r) => [s, r])))
+        : () => D.replaceAll({});
+      if (await UI.guard(wipe)) { UI.go(''); UI.toast('全データを削除しました'); }
     };
   };
 })(window.KB = window.KB || {});
@@ -2676,14 +3466,35 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
     }
     KB.invalidate();
     document.getElementById('fab').addEventListener('click', () => KB.actions.openTx());
+
+    // Googleドライブ同期
+    const S = KB.sync;
+    KB.onDataChanged = () => S.schedule();
+    S.onStatus(UI.updateSync);
+    S.onApplied = () => UI.render();
+    document.getElementById('sync-btn').addEventListener('click', async () => {
+      const ok = await S.run(true);
+      if (!ok && S.status === 'error') UI.toast(S.message, 'error');
+      else if (!ok && S.status === 'offline') UI.toast('オフラインのため同期できません', 'error');
+      if (UI.parseHash().path === 'config') UI.render();
+    });
+    if (S.enabled()) {
+      KB.drive.loadGis().catch(() => {});
+      if (KB.drive.hasToken()) S.run(false);
+      else S.status = 'login';
+      S.refreshPending();
+    }
+    window.addEventListener('online', () => S.schedule(500));
     window.addEventListener('hashchange', UI.render);
     // 日付が変わったら「今日」を更新
     let day = KB.util.todayStr();
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && KB.util.todayStr() !== day) {
+      if (document.visibilityState !== 'visible') return;
+      if (KB.util.todayStr() !== day) {
         day = KB.util.todayStr();
         UI.render();
       }
+      if (S.enabled() && KB.drive.hasToken()) S.run(false);
     });
     UI.render();
   }
