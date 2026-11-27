@@ -214,6 +214,35 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 #toast.error { background: var(--bad); }
 
+/* カレンダー */
+.cal { table-layout: fixed; width: 100%; border-collapse: collapse; margin-top: 6px; }
+.cal th { font-size: .78rem; color: var(--ink2); padding: 6px 0; text-align: center; font-weight: 600; }
+.cal th.sun, .cal-day.sun .cal-num { color: #c2402f; }
+.cal th.sat, .cal-day.sat .cal-num { color: #2f62c0; }
+.cal td { border: 1px solid var(--line2); vertical-align: top; height: 92px; padding: 4px 6px; }
+.cal-day { cursor: pointer; }
+.cal-day:hover { background: #f7f9f6; }
+.cal-day.today { background: var(--accent-soft); }
+.cal-day.sel { box-shadow: inset 0 0 0 2px var(--accent); }
+.cal-empty { background: #fafaf8; }
+.cal-top { display: flex; justify-content: space-between; align-items: center; gap: 2px; }
+.cal-num { font-weight: 700; font-size: .85rem; }
+.cal-day.today .cal-num { background: var(--accent); color: #fff !important; border-radius: 50%; min-width: 1.6em; text-align: center; }
+.cal-marks { display: flex; gap: 2px; }
+.cal-inc, .cal-exp { font-size: .8rem; font-weight: 600; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cal-inc { color: var(--inc); }
+.cal-exp { color: var(--exp); }
+.cal-wd { font-size: .68rem; font-weight: 600; background: #eef1fb; color: #3b55a5; border-radius: 4px; padding: 0 4px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cal-mark { display: inline-block; font-size: .62rem; font-weight: 700; line-height: 1.5; color: #fff; border-radius: 3px; padding: 0 3px; }
+.cal-mark.snap { background: var(--accent); }
+.cal-mark.snap.bad { background: var(--bad); }
+.cal-mark.wd { background: #3b55a5; }
+.cal-legend { margin-left: 8px; white-space: nowrap; }
+.cal-legend .cal-mark { margin: 0 2px 0 8px; }
+.cal-bal { font-size: .66rem; text-align: right; margin-top: 8px; white-space: nowrap; font-weight: 600; }
+.cal-bal.est { color: var(--ink2); font-weight: 400; }
+.sp-only, .sp-only-inline, .sp-inline { display: none; }
+
 .print-only { display: none; }
 .show-sm { display: none; }
 
@@ -238,6 +267,14 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
   dialog { max-height: calc(100vh - 16px); }
   .dlg-body { padding: 8px 14px 14px; }
   .ledger { min-width: 620px; }
+  .pc-only { display: none !important; }
+  .sp-only { display: block; }
+  .sp-only-inline, .sp-inline { display: inline-block; }
+  .cal th { font-size: .72rem; }
+  .cal td { height: 58px; padding: 3px 2px; }
+  .cal-num { font-size: .78rem; }
+  .cal-legend { display: block; margin: 4px 0 0; white-space: normal; }
+  .cal-legend .cal-mark:first-child { margin-left: 0; }
   .ledger td, .ledger th { font-size: .82rem; padding: 6px 5px; }
 }
 
@@ -883,6 +920,80 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
 
 </script>
 <script>
+/* カレンダー（設計書「カレンダー」）：日ごとの収支・引き落とし・残高登録・夜の残高 */
+(function (KB) {
+  'use strict';
+  const U = KB.util;
+  const B = KB.balance;
+  const C = KB.credit;
+  const CAL = (KB.calendar = {});
+
+  /**
+   * y年m月のカレンダー用データ
+   * 各日：income / expense（差額調整を含む。マイナスの調整は支出、プラスは収入）
+   *       adjust（うち調整の合計）、txs（その日の取引）、withdrawals（カードごとの引き落とし）
+   *       snaps（その日の残高登録と差額）、balance（夜時点の合計残高）
+   */
+  CAL.month = function (model, y, m) {
+    const from = U.monthStart(y, m), to = U.monthEnd(y, m);
+    const days = new Map();
+    for (let d = from; d <= to; d = U.addDays(d, 1))
+      days.set(d, { date: d, income: 0, expense: 0, adjust: 0, txs: [], withdrawals: [], snaps: [] });
+
+    model.data.transactions.forEach((t) => {
+      const day = days.get(t.date);
+      if (!day) return;
+      day.txs.push(t);
+      if (t.type === 'income') day.income += t.amount;
+      else if (t.type === 'expense') day.expense += t.amount;
+      else if (t.type === 'adjust') {
+        day.adjust += t.amount;
+        if (t.amount < 0) day.expense += -t.amount;
+        else day.income += t.amount;
+      }
+    });
+
+    // 引き落とし（カードごと。引き落とし口座が未設定のカードも日付ごとの合計は出す）
+    model.data.accounts.filter((a) => a.kind === 'credit').forEach((card) => {
+      C.groups(model, card.id).forEach((g) => {
+        const day = days.get(g.date);
+        if (day) day.withdrawals.push({ card, total: g.total, count: g.count, auto: g.auto, insufficient: g.insufficient });
+      });
+    });
+
+    model.data.snapshots.forEach((s) => {
+      const day = days.get(s.date);
+      if (day) day.snaps.push({ snap: s, info: model.diffs.get(s.id) });
+    });
+
+    const accIds = [...model.perAcc.keys()];
+    let income = 0, expense = 0, adjust = 0;
+    days.forEach((day) => {
+      day.txs.sort((a, b) => ((a.createdAt || '') < (b.createdAt || '') ? -1 : 1));
+      day.withdrawTotal = U.sum(day.withdrawals, (w) => w.total);
+      day.hasDiff = day.snaps.some((x) => x.info && !x.info.first && x.info.diff !== 0);
+      const tot = B.totalAt(model, day.date, 'end', accIds);
+      day.balance = tot.unknown === accIds.length ? null : tot;
+      income += day.income;
+      expense += day.expense;
+      adjust += day.adjust;
+    });
+    return { y, m, from, to, days: [...days.values()], income, expense, net: income - expense, adjust };
+  };
+
+  /** 日曜始まりのマス目（前後の空白を null で埋める） */
+  CAL.grid = function (month) {
+    const first = new Date(U.dayNum(month.from) * 864e5).getUTCDay();
+    const cells = Array(first).fill(null).concat(month.days);
+    while (cells.length % 7) cells.push(null);
+    const weeks = [];
+    for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
+    return weeks;
+  };
+})(typeof window !== 'undefined' ? (window.KB = window.KB || {}) : (globalThis.KB = globalThis.KB || {}));
+
+</script>
+<script>
 /* 保存（IndexedDB）。使えない環境ではメモリだけで動き、画面に警告を出す */
 (function (KB) {
   'use strict';
@@ -1101,7 +1212,7 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
   const UI = (KB.ui = { views: {} });
 
   UI.NAV = [
-    ['', 'ホーム'], ['list', '取引一覧'], ['balance', '残高'], ['withdraw', '引き落とし'],
+    ['', 'ホーム'], ['calendar', 'カレンダー'], ['list', '取引一覧'], ['balance', '残高'], ['withdraw', '引き落とし'],
     ['report', '月次'], ['annual', '年次'], ['ledger', '出納帳'], ['config', '設定'],
   ];
   UI.KIND = { cash: '現金', bank: '銀行', emoney: '電子マネー', credit: 'クレジットカード', other: 'その他' };
@@ -2374,6 +2485,169 @@ dialog.confirm { width: min(420px, calc(100vw - 32px)); }
       if (!(await UI.confirm('本当に削除しますか？', { okLabel: '全データを削除', danger: true }))) return;
       if (await UI.guard(() => D.replaceAll({}))) { UI.go(''); UI.toast('全データを削除しました'); }
     };
+  };
+})(window.KB = window.KB || {});
+
+</script>
+<script>
+/* 画面：カレンダー（PC＝収入と支出、スマホ＝夜の残高。日付を押すとその日の中身） */
+(function (KB) {
+  'use strict';
+  const U = KB.util, UI = KB.ui, B = KB.balance, CAL = KB.calendar, A = KB.actions;
+  const V = UI.views;
+  let selected = null; // 選んだ日（'YYYY-MM-DD'）
+  const WD = ['日', '月', '火', '水', '木', '金', '土'];
+  const narrow = () => window.matchMedia && window.matchMedia('(max-width: 760px)').matches;
+
+  // スマホのマス用：桁が多いときは「万」で短くする
+  const compact = (v) => {
+    const a = Math.abs(v), sign = v < 0 ? '−' : '';
+    if (a < 100000) return sign + a.toLocaleString('ja-JP');
+    return sign + (a / 10000).toFixed(a >= 1000000 ? 0 : 1).replace(/\.0$/, '') + '万';
+  };
+
+  function snapStatus(info) {
+    if (!info || info.first) return '<span class="muted">起点</span>';
+    if (info.diff === 0 && info.adjSum === 0) return '<span class="ok-text">一致</span>';
+    if (info.diff === 0) return `<span class="ok-text">調整済</span>（${U.yen(info.adjSum)}）`;
+    return `<span class="tag bad">差額あり</span> <span class="neg">${info.diff > 0 ? '+' : ''}${U.yen(info.diff)}</span>`;
+  }
+
+  function txRow(model, t) {
+    const acc = model.accById.get(t.accountId);
+    let label, sub = '', amt;
+    if (t.type === 'transfer') {
+      const to = model.accById.get(t.toAccountId);
+      label = '振替';
+      sub = `${U.esc(acc ? acc.name : '')} → ${U.esc(to ? to.name : '')}`;
+      amt = `<span class="amt">${U.num(t.amount)}</span>`;
+    } else if (t.type === 'adjust') {
+      const s = model.snapById.get(t.snapshotId);
+      label = '残高調整（使途不明）';
+      sub = s ? `${U.esc(acc ? acc.name : '')} の残高登録（${s.timing === 'start' ? '朝' : '夜'} ${U.yen(s.amount)}）に対する調整` : '';
+      amt = `<span class="amt ${t.amount < 0 ? 'exp' : 'inc'}">${t.amount < 0 ? '−' : '+'}${U.num(Math.abs(t.amount))}</span>`;
+    } else {
+      const c = model.catById.get(t.categoryId);
+      label = `<span class="dot" style="background:${U.esc(c && c.color ? c.color : '#8c959f')}"></span>${U.esc(c ? c.name : '（未分類）')}`;
+      sub = U.esc(acc ? acc.name : '');
+      if (acc && acc.kind === 'credit') sub += t.withdrawDate ? `　引落 ${U.md(t.withdrawDate)}` : '　<span class="neg">引落日 未設定</span>';
+      amt = UI.signed(t.amount, t.type);
+    }
+    if (t.memo) sub += (sub ? '　' : '') + U.esc(t.memo);
+    return `<tr class="clickable" data-cal-tx="${t.id}"><td>${label}${sub ? `<div class="sub">${sub}</div>` : ''}</td><td class="r nowrap">${amt}</td></tr>`;
+  }
+
+  function detailHTML(model, day, showTitle) {
+    const accs = model.data.accounts.filter((a) => !a.archived || (model.perAcc.get(a.id) || {}).snaps.length);
+    const parts = [];
+    if (showTitle) parts.push(`<h2>${U.ymd(day.date)}（${U.weekday(day.date)}）</h2>`);
+    parts.push(`<div class="stats"><div><span>収入</span><b class="inc">${U.yen(day.income)}</b></div>
+      <div><span>支出</span><b class="exp">${U.yen(day.expense)}</b></div>
+      <div><span>収支</span><b class="${day.income - day.expense < 0 ? 'neg' : ''}">${U.yen(day.income - day.expense)}</b></div></div>`);
+    if (day.adjust) parts.push(`<p class="hint">収入・支出には残高調整（使途不明）${U.yen(day.adjust)}を含みます。</p>`);
+    parts.push('<h3>取引</h3>' + (day.txs.length
+      ? `<table class="list"><tbody>${day.txs.map((t) => txRow(model, t)).join('')}</tbody></table>`
+      : '<p class="empty">この日の取引はありません</p>'));
+    if (day.withdrawals.length)
+      parts.push(`<h3>引き落とし</h3><table class="list"><tbody>${day.withdrawals.map((w) => {
+        const bank = w.auto ? model.accById.get(w.card.settlementAccountId) : null;
+        return `<tr class="clickable" data-cal-wd><td>${U.esc(w.card.name)}<div class="sub">${w.count}件　${bank ? U.esc(bank.name) + 'から' : '引き落とし口座 未設定'}</div></td>
+          <td class="r nowrap"><b>${U.yen(w.total)}</b>${w.insufficient ? ' <span class="tag bad">残高不足</span>' : ''}</td></tr>`;
+      }).join('')}</tbody></table>`);
+    if (day.snaps.length)
+      parts.push(`<h3>残高登録</h3><table class="list"><tbody>${day.snaps.map(({ snap, info }) => {
+        const acc = model.accById.get(snap.accountId);
+        return `<tr class="clickable" data-cal-snap="${snap.id}"><td>${U.esc(acc ? acc.name : '')} <span class="tag">${snap.timing === 'start' ? '朝' : '夜'}</span>
+          <div class="sub">${snapStatus(info)}</div></td><td class="r nowrap">${U.yen(snap.amount)}</td></tr>`;
+      }).join('')}</tbody></table>`);
+    const tot = day.balance;
+    parts.push(`<h3>この日の夜の残高</h3><table class="kv">${accs.map((a) => `<tr><th>${U.esc(a.name)}</th><td class="r">${UI.balanceHTML(B.balanceAt(model, a.id, day.date, 'end'))}</td></tr>`).join('')}
+      <tr class="total"><th>合計</th><td class="r">${tot ? `<span class="amt">${U.yen(tot.value)}</span>${tot.estimated ? ' <span class="tag est">推定を含む</span>' : ''}` : '<span class="muted">不明</span>'}</td></tr></table>`);
+    parts.push(`<div class="actions left wrap"><button type="button" class="btn primary" data-cal-add>この日に取引を追加</button>
+      <button type="button" class="btn" data-cal-addsnap>この日の残高を登録</button></div>`);
+    return parts.join('');
+  }
+
+  function bindDetail(el, model, day, beforeOpen) {
+    const pre = () => beforeOpen && beforeOpen();
+    el.querySelectorAll('[data-cal-tx]').forEach((tr) => (tr.onclick = () => {
+      pre();
+      A.openTx(model.data.transactions.find((t) => t.id === tr.dataset.calTx));
+    }));
+    el.querySelectorAll('[data-cal-snap]').forEach((tr) => (tr.onclick = () => {
+      pre();
+      A.openSnapshot(model.data.snapshots.find((s) => s.id === tr.dataset.calSnap));
+    }));
+    el.querySelectorAll('[data-cal-wd]').forEach((tr) => (tr.onclick = () => { pre(); UI.go('withdraw'); }));
+    const add = el.querySelector('[data-cal-add]');
+    if (add) add.onclick = () => { pre(); A.openTx(null, { date: day.date }); };
+    const addSnap = el.querySelector('[data-cal-addsnap]');
+    if (addSnap) addSnap.onclick = () => { pre(); A.openSnapshot(null, { date: day.date }); };
+  }
+
+  V.calendar = function (root, params) {
+    const { model } = KB.live();
+    const [ty, tm] = UI.thisYM();
+    const y = +params.y || ty, m = +params.m || tm;
+    const mo = CAL.month(model, y, m);
+    const nav = UI.monthNav(y, m);
+    const today = U.todayStr();
+    const ym = `${y}-${U.pad(m)}`;
+    if (!selected || U.ym(selected) !== ym) selected = U.ym(today) === ym ? today : mo.from;
+    const byDate = new Map(mo.days.map((d) => [d.date, d]));
+
+    const cell = (d, col) => {
+      if (!d) return '<td class="cal-empty"></td>';
+      const cls = ['cal-day', col === 0 ? 'sun' : col === 6 ? 'sat' : '', d.date === today ? 'today' : '', d.date === selected ? 'sel' : ''].join(' ');
+      const snapMark = d.snaps.length ? `<span class="cal-mark snap ${d.hasDiff ? 'bad' : ''}" title="${d.hasDiff ? '残高登録（差額あり）' : '残高登録'}">残</span>` : '';
+      const wdMark = d.withdrawTotal ? `<span class="cal-mark wd sp-inline" title="引き落とし ${U.yen(d.withdrawTotal)}">引</span>` : '';
+      const bal = d.balance ? `<div class="cal-bal sp-only ${d.balance.estimated ? 'est' : ''} ${d.balance.value < 0 ? 'neg' : ''}">${compact(d.balance.value)}</div>` : '';
+      return `<td class="${cls}" data-day="${d.date}" tabindex="0" role="button" aria-label="${U.ymd(d.date)}（${WD[col]}）">
+        <div class="cal-top"><span class="cal-num">${+d.date.slice(8)}</span><span class="cal-marks">${snapMark}${wdMark}</span></div>
+        <div class="pc-only">${d.income ? `<div class="cal-inc">+${U.num(d.income)}</div>` : ''}${d.expense ? `<div class="cal-exp">−${U.num(d.expense)}</div>` : ''}
+          ${d.withdrawTotal ? `<div class="cal-wd" title="${d.withdrawals.map((w) => U.esc(w.card.name) + ' ' + U.yen(w.total)).join('、')}">引き落とし ${U.num(d.withdrawTotal)}円</div>` : ''}</div>
+        ${bal}</td>`;
+    };
+
+    const sel = byDate.get(selected);
+    root.innerHTML = `
+      <div class="pager"><a class="btn small" href="#calendar-${nav.prev[0]}-${nav.prev[1]}">‹ 前月</a>
+        <h1>${y}年${m}月</h1><a class="btn small" href="#calendar-${nav.next[0]}-${nav.next[1]}">翌月 ›</a></div>
+      <section class="card">
+        <div class="stats cal-sum">
+          <div><span>収入</span><b class="inc">${U.yen(mo.income)}</b></div>
+          <div><span>支出</span><b class="exp">${U.yen(mo.expense)}</b></div>
+          <div><span>収支</span><b class="${mo.net < 0 ? 'neg' : ''}">${mo.net > 0 ? '+' : ''}${U.yen(mo.net)}</b></div>
+        </div>
+        <p class="hint">${mo.adjust ? `収入・支出には残高調整（使途不明）${U.yen(mo.adjust)}を含みます。` : ''}<span class="sp-only-inline">マスの数字はその日の夜の残高です。</span>
+          <span class="cal-legend"><span class="cal-mark snap">残</span>残高登録 <span class="cal-mark snap bad">残</span>差額あり <span class="cal-mark wd">引</span>引き落とし</span>
+          ${U.ym(today) !== ym ? `<a href="#calendar-${+today.slice(0, 4)}-${+today.slice(5, 7)}">今月へ</a>` : ''}</p>
+        <table class="cal"><thead><tr>${WD.map((w, i) => `<th class="${i === 0 ? 'sun' : i === 6 ? 'sat' : ''}">${w}</th>`).join('')}</tr></thead>
+          <tbody>${CAL.grid(mo).map((wk) => `<tr>${wk.map((d, i) => cell(d, i)).join('')}</tr>`).join('')}</tbody></table>
+      </section>
+      <section class="card pc-only" id="cal-detail">${sel ? detailHTML(model, sel, true) : ''}</section>`;
+
+    if (sel) bindDetail(root.querySelector('#cal-detail'), model, sel);
+    const open = (date) => {
+      selected = date;
+      if (narrow()) {
+        const day = byDate.get(date);
+        root.querySelectorAll('.cal-day.sel').forEach((x) => x.classList.remove('sel'));
+        const td = root.querySelector(`[data-day="${date}"]`);
+        if (td) td.classList.add('sel');
+        const dlg = UI.openDialog({
+          title: `${U.ymd(date)}（${U.weekday(date)}）`,
+          body: detailHTML(model, day, false),
+          onMount(el) { bindDetail(el, model, day); },
+        });
+        return dlg;
+      }
+      V.calendar(root, params);
+    };
+    root.querySelectorAll('[data-day]').forEach((td) => {
+      td.addEventListener('click', () => open(td.dataset.day));
+      td.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(td.dataset.day); } });
+    });
   };
 })(window.KB = window.KB || {});
 

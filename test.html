@@ -617,6 +617,80 @@
 
 </script>
 <script>
+/* カレンダー（設計書「カレンダー」）：日ごとの収支・引き落とし・残高登録・夜の残高 */
+(function (KB) {
+  'use strict';
+  const U = KB.util;
+  const B = KB.balance;
+  const C = KB.credit;
+  const CAL = (KB.calendar = {});
+
+  /**
+   * y年m月のカレンダー用データ
+   * 各日：income / expense（差額調整を含む。マイナスの調整は支出、プラスは収入）
+   *       adjust（うち調整の合計）、txs（その日の取引）、withdrawals（カードごとの引き落とし）
+   *       snaps（その日の残高登録と差額）、balance（夜時点の合計残高）
+   */
+  CAL.month = function (model, y, m) {
+    const from = U.monthStart(y, m), to = U.monthEnd(y, m);
+    const days = new Map();
+    for (let d = from; d <= to; d = U.addDays(d, 1))
+      days.set(d, { date: d, income: 0, expense: 0, adjust: 0, txs: [], withdrawals: [], snaps: [] });
+
+    model.data.transactions.forEach((t) => {
+      const day = days.get(t.date);
+      if (!day) return;
+      day.txs.push(t);
+      if (t.type === 'income') day.income += t.amount;
+      else if (t.type === 'expense') day.expense += t.amount;
+      else if (t.type === 'adjust') {
+        day.adjust += t.amount;
+        if (t.amount < 0) day.expense += -t.amount;
+        else day.income += t.amount;
+      }
+    });
+
+    // 引き落とし（カードごと。引き落とし口座が未設定のカードも日付ごとの合計は出す）
+    model.data.accounts.filter((a) => a.kind === 'credit').forEach((card) => {
+      C.groups(model, card.id).forEach((g) => {
+        const day = days.get(g.date);
+        if (day) day.withdrawals.push({ card, total: g.total, count: g.count, auto: g.auto, insufficient: g.insufficient });
+      });
+    });
+
+    model.data.snapshots.forEach((s) => {
+      const day = days.get(s.date);
+      if (day) day.snaps.push({ snap: s, info: model.diffs.get(s.id) });
+    });
+
+    const accIds = [...model.perAcc.keys()];
+    let income = 0, expense = 0, adjust = 0;
+    days.forEach((day) => {
+      day.txs.sort((a, b) => ((a.createdAt || '') < (b.createdAt || '') ? -1 : 1));
+      day.withdrawTotal = U.sum(day.withdrawals, (w) => w.total);
+      day.hasDiff = day.snaps.some((x) => x.info && !x.info.first && x.info.diff !== 0);
+      const tot = B.totalAt(model, day.date, 'end', accIds);
+      day.balance = tot.unknown === accIds.length ? null : tot;
+      income += day.income;
+      expense += day.expense;
+      adjust += day.adjust;
+    });
+    return { y, m, from, to, days: [...days.values()], income, expense, net: income - expense, adjust };
+  };
+
+  /** 日曜始まりのマス目（前後の空白を null で埋める） */
+  CAL.grid = function (month) {
+    const first = new Date(U.dayNum(month.from) * 864e5).getUTCDay();
+    const cells = Array(first).fill(null).concat(month.days);
+    while (cells.length % 7) cells.push(null);
+    const weeks = [];
+    for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
+    return weeks;
+  };
+})(typeof window !== 'undefined' ? (window.KB = window.KB || {}) : (globalThis.KB = globalThis.KB || {}));
+
+</script>
+<script>
 /* 残高計算の自動テスト（設計書「テスト観点」） — test.html と Node の両方で動く */
 (function (KB) {
   'use strict';
@@ -727,6 +801,22 @@
     m = B.buildModel(dN);
     eq('引き落とし口座が未設定のカードも、引き落とし日ごとの合計は出る', C.groups(m, 'カード').map((g) => [g.date, g.total, g.auto]), [['2026-12-10', 5000, false]]);
     eq('引き落とし口座が未設定なら銀行の残高は変わらない', B.balanceAt(m, '銀行', '2026-12-10', 'end').value, 100000);
+
+    // カレンダー
+    const CAL = KB.calendar;
+    m = B.buildModel(withTx(dC, adjust));
+    const nv = CAL.month(m, 2026, 11);
+    const day = (mo, d) => mo.days.find((x) => x.date === d);
+    eq('カレンダー：11月の合計（カードは使った日、調整は支出に含む）', [nv.income, nv.expense, nv.adjust], [0, 9500, -500]);
+    eq('カレンダー：11/25 は調整500円が支出、残高登録あり、差額は解消', [day(nv, '2026-11-25').expense, day(nv, '2026-11-25').snaps.length, day(nv, '2026-11-25').hasDiff], [500, 1, false]);
+    eq('カレンダー：11/14 のカード利用は支出に入る', day(nv, '2026-11-14').expense, 3000);
+    eq('カレンダー：11/18 夜の合計残高', [day(nv, '2026-11-18').balance.value, day(nv, '2026-11-18').balance.estimated], [29200 + 100000 - 5000, false]);
+    const dec = CAL.month(m, 2026, 12);
+    eq('カレンダー：12/10 に引き落とし5,000円の印、支出には入らない',
+      [day(dec, '2026-12-10').withdrawTotal, day(dec, '2026-12-10').withdrawals.map((w) => [w.card.id, w.count]), day(dec, '2026-12-10').expense], [5000, [['カード', 2]], 0]);
+    eq('カレンダー：調整前は 11/25 に差額ありの印', day(CAL.month(B.buildModel(base()), 2026, 11), '2026-11-25').hasDiff, true);
+    const wk = CAL.grid(nv);
+    eq('カレンダー：2026年11月は日曜始まりで5週、30日は月曜の列', [wk.length, wk[0][0].date, wk[4][1].date, wk[4][2]], [5, '2026-11-01', '2026-11-30', null]);
 
     // 年次
     m = B.buildModel(withTx(dC, adjust));
